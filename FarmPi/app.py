@@ -58,6 +58,17 @@ CAMERA_DIR.mkdir(parents=True, exist_ok=True)
 GO2RTC_PORT = int(os.getenv("GO2RTC_PORT", "1984"))
 GO2RTC_PLAYER = BASE_DIR / "static" / "go2rtc" / "video-stream.js"
 
+# One PTZ worker per camera: kept-alive connection, latest-command-wins,
+# guaranteed STOP and a heartbeat watchdog (see ptz_controller.py).
+from ptz_controller import PtzController, PtzError
+SOLAR_PTZ = PtzController(SOLAR_CAMERA_HOST, SOLAR_CAMERA_HTTP_PORT, SOLAR_CAMERA_PROFILE,
+                          log=lambda message: print(message, flush=True))
+PTZ_DIRECTIONS = {
+    "up": (0, 1, 0), "down": (0, -1, 0), "left": (-1, 0, 0), "right": (1, 0, 0),
+    "up_left": (-1, 1, 0), "up_right": (1, 1, 0), "down_left": (-1, -1, 0), "down_right": (1, -1, 0),
+    "zoom_in": (0, 0, 1), "zoom_out": (0, 0, -1),
+}
+
 
 # =============================================================================
 # HUNTER HYDRAWISE SETTINGS - EDIT THESE BEFORE UPLOADING TO THE FARMPI
@@ -879,6 +890,14 @@ CAMERA_HTML = r"""
     .panel h3 { margin: 0 0 12px; font-size: 14px; color: #7ee89a; }
     .ptz { display: grid; grid-template-columns: repeat(3, 64px); grid-template-rows: repeat(3, 52px); justify-content: center; gap: 7px; touch-action: none; }
     .ptz button { font-size: 20px; padding: 0; }
+    .ptz button.diag { font-size: 15px; opacity: .8; }
+    .speed { display: flex; justify-content: center; gap: 6px; margin-top: 10px; }
+    .speed button { min-width: 70px; font-size: 12px; }
+    .speed button.active { border-color: #55dd78; background: #20472c; }
+    .ptz-status { margin-top: 10px; text-align: center; font-size: 12px; color: #9ba69f; }
+    .ptz-status.good::before { content: "● "; color: #55dd78; }
+    .ptz-status.slow::before { content: "● "; color: #e0b84a; }
+    .ptz-status.bad::before { content: "● "; color: #ef6461; }
     .zoom { display: flex; justify-content: center; gap: 8px; margin-top: 10px; }
     .zoom button { min-width: 96px; }
     .presets { display: flex; flex-wrap: wrap; gap: 7px; }
@@ -918,12 +937,16 @@ CAMERA_HTML = r"""
       <section class="panel">
         <h3>PTZ</h3>
         <div class="ptz">
-          <span></span><button data-move="up" aria-label="Tilt up">▲</button><span></span>
+          <button class="diag" data-move="up_left" aria-label="Up left">◤</button><button data-move="up" aria-label="Tilt up">▲</button><button class="diag" data-move="up_right" aria-label="Up right">◥</button>
           <button data-move="left" aria-label="Pan left">◀</button><button id="homeBtn" aria-label="Home">⌂</button><button data-move="right" aria-label="Pan right">▶</button>
-          <span></span><button data-move="down" aria-label="Tilt down">▼</button><span></span>
+          <button class="diag" data-move="down_left" aria-label="Down left">◣</button><button data-move="down" aria-label="Tilt down">▼</button><button class="diag" data-move="down_right" aria-label="Down right">◢</button>
         </div>
         <div class="zoom"><button data-move="zoom_in">Zoom +</button><button data-move="zoom_out">Zoom −</button></div>
-        <div class="hint">Hold a direction or zoom button to move; release to stop. A quick tap gives a small nudge.</div>
+        <div class="speed" id="speed">
+          <button data-speed="0.25">Slow</button><button data-speed="0.55">Normal</button><button data-speed="0.9">Fast</button>
+        </div>
+        <div id="ptzStatus" class="ptz-status">PTZ: checking…</div>
+        <div class="hint">Hold a direction or zoom button to move; release to stop. A quick tap gives a small nudge. If the connection drops while moving, the camera stops by itself.</div>
       </section>
       <section class="panel">
         <h3>Presets</h3>
@@ -995,20 +1018,42 @@ CAMERA_HTML = r"""
     } catch (_) { document.getElementById('statusText').textContent = 'ERROR'; }
   }
 
-  // ---------- PTZ: move while held, stop on release ----------
-  async function ptz(action, extra={}) {
-    try {
-      const r = await fetch('/api/camera/solar/ptz', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action, ...extra})});
-      const d = await r.json(); if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`); return d;
-    } catch (e) { showError(`PTZ: ${e.message}`); }
+  // ---------- PTZ ----------
+  // The Pi's PTZ worker does the talking to the camera; these calls return at once.
+  // While a button is held we send a heartbeat; if it stops (tablet asleep, WiFi
+  // dropped) the Pi stops the camera within ~1.5 s.
+  const ptzStatusEl = document.getElementById('ptzStatus');
+  function showPtzHealth(h) {
+    if (!h) return;
+    if (!h.responding) { ptzStatusEl.className = 'ptz-status bad'; ptzStatusEl.textContent = `PTZ not responding${h.last_error ? ' – ' + h.last_error : ''}`; return; }
+    if (h.avg_ms == null) { ptzStatusEl.className = 'ptz-status'; ptzStatusEl.textContent = 'PTZ ready'; return; }
+    ptzStatusEl.className = `ptz-status ${h.avg_ms > 600 ? 'slow' : 'good'}`;
+    ptzStatusEl.textContent = `PTZ responding · ${h.avg_ms} ms${h.avg_ms > 600 ? ' (slow camera link)' : ''}`;
   }
-  // Commands go out strictly in order, so a STOP can never overtake its MOVE.
-  let ptzQueue = Promise.resolve();
-  const queuePtz = (action, extra) => (ptzQueue = ptzQueue.then(() => ptz(action, extra)));
+  async function ptz(action, extra={}, opts={}) {
+    try {
+      const r = await fetch('/api/camera/solar/ptz', {method:'POST', keepalive: !!opts.keepalive, headers:{'Content-Type':'application/json'}, body:JSON.stringify({action, ...extra})});
+      const d = await r.json(); if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+      showPtzHealth(d.ptz); return d;
+    } catch (e) { ptzStatusEl.className = 'ptz-status bad'; ptzStatusEl.textContent = `Can't reach FarmPi: ${e.message}`; }
+  }
+  const queuePtz = (action, extra) => ptz(action, extra);
+
+  let speed = 0.55;
+  try { speed = parseFloat(localStorage.getItem('ptzSpeed')) || 0.55; } catch (_) {}
+  document.querySelectorAll('#speed [data-speed]').forEach(b => {
+    b.classList.toggle('active', parseFloat(b.dataset.speed) === speed);
+    b.onclick = () => {
+      speed = parseFloat(b.dataset.speed);
+      try { localStorage.setItem('ptzSpeed', String(speed)); } catch (_) {}
+      document.querySelectorAll('#speed [data-speed]').forEach(x => x.classList.toggle('active', x === b));
+    };
+  });
 
   const MIN_NUDGE_MS = 250;      // a quick tap still moves a little
-  const MAX_HOLD_MS = 20000;     // safety stop if a release is ever missed
-  let held = null, heldAt = 0, safetyTimer = null;
+  const MAX_HOLD_MS = 30000;     // safety stop if a release is ever missed
+  const HEARTBEAT_MS = 400;
+  let held = null, heldAt = 0, safetyTimer = null, beatTimer = null;
 
   function startMove(btn, e) {
     e.preventDefault();
@@ -1016,16 +1061,17 @@ CAMERA_HTML = r"""
     held = btn; heldAt = performance.now();
     btn.classList.add('active');
     try { btn.setPointerCapture(e.pointerId); } catch (_) {}
-    queuePtz(btn.dataset.move);
+    ptz(btn.dataset.move, {speed});
+    beatTimer = setInterval(() => ptz('hold'), HEARTBEAT_MS);
     safetyTimer = setTimeout(stopMove, MAX_HOLD_MS);
   }
   function stopMove() {
     if (!held) return;
     const btn = held; held = null;
-    clearTimeout(safetyTimer);
+    clearTimeout(safetyTimer); clearInterval(beatTimer);
     btn.classList.remove('active');
     const wait = Math.max(0, MIN_NUDGE_MS - (performance.now() - heldAt));
-    setTimeout(() => queuePtz('stop'), wait);
+    setTimeout(() => ptz('stop', {}, {keepalive: true}), wait);
   }
   document.querySelectorAll('[data-move]').forEach(btn => {
     Object.assign(btn.style, {touchAction: 'none', userSelect: 'none', webkitUserSelect: 'none', webkitTouchCallout: 'none'});
@@ -1035,6 +1081,10 @@ CAMERA_HTML = r"""
   });
   window.addEventListener('blur', stopMove);
   document.addEventListener('visibilitychange', () => { if (document.hidden) stopMove(); });
+  async function refreshPtzHealth() {
+    if (held) return;
+    try { const r = await fetch('/api/camera/solar/ptz/health', {cache:'no-store'}); showPtzHealth(await r.json()); } catch (_) {}
+  }
 
   document.getElementById('homeBtn').onclick = () => queuePtz('home');
   document.getElementById('subBtn').onclick = () => { profile = 'sub'; if (mode !== 'direct') chooseMode(); else render(); };
@@ -1053,7 +1103,7 @@ CAMERA_HTML = r"""
   }
   window.addEventListener('pagehide', () => navigator.sendBeacon('/api/camera/solar/snapshot'));
   feed.onerror = () => { if (mode === 'basic') showError('Basic video could not start. Check camera credentials and ffmpeg on FarmPi.'); };
-  chooseMode(); status(); loadPresets(); setInterval(status, 15000);
+  chooseMode(); status(); loadPresets(); refreshPtzHealth(); setInterval(status, 15000); setInterval(refreshPtzHealth, 10000);
 </script>
 </body>
 </html>
@@ -1103,20 +1153,11 @@ def camera_online(timeout=0.8):
 
 
 def onvif_ptz_request(body_xml, timeout=3):
-    envelope = f'''<?xml version="1.0" encoding="UTF-8"?>
-<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"
- xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl"
- xmlns:tt="http://www.onvif.org/ver10/schema">
-<s:Body>{body_xml}</s:Body></s:Envelope>'''
-    url = f"http://{SOLAR_CAMERA_HOST}:{SOLAR_CAMERA_HTTP_PORT}/onvif/ptz"
-    req = Request(url, data=envelope.encode("utf-8"), headers={"Content-Type": "application/soap+xml; charset=utf-8"}, method="POST")
+    # Goes through the camera's PTZ worker so requests never overlap.
     try:
-        with urlopen(req, timeout=timeout) as response:
-            return response.read()
-    except HTTPError as error:
-        raise RuntimeError(f"Camera returned HTTP {error.code}") from None
-    except URLError as error:
-        raise RuntimeError(f"Could not reach camera PTZ service: {error.reason}") from None
+        return SOLAR_PTZ.request(body_xml)
+    except PtzError as error:
+        raise RuntimeError(str(error)) from None
 
 
 def capture_solar_thumbnail(profile="sub"):
@@ -1217,44 +1258,36 @@ def solar_camera_live():
 
 @app.route("/api/camera/solar/ptz", methods=["POST"])
 def solar_camera_ptz():
+    # Returns immediately; the PTZ worker talks to the camera in the background.
     payload = request.get_json(silent=True) or {}
     action = str(payload.get("action", "")).lower()
-    speed = SOLAR_CAMERA_PTZ_SPEED
-    if action in {"up", "down", "left", "right", "zoom_in", "zoom_out"}:
-        x = y = z = 0.0
-        if action == "left": x = -speed
-        elif action == "right": x = speed
-        elif action == "up": y = speed
-        elif action == "down": y = -speed
-        elif action == "zoom_in": z = speed
-        elif action == "zoom_out": z = -speed
-        body = (
-            f"<tptz:ContinuousMove><tptz:ProfileToken>{SOLAR_CAMERA_PROFILE}</tptz:ProfileToken>"
-            f"<tptz:Velocity><tt:PanTilt x=\"{x}\" y=\"{y}\"/><tt:Zoom x=\"{z}\"/></tptz:Velocity>"
-            f"</tptz:ContinuousMove>"
-        )
+    try:
+        speed = float(payload.get("speed", SOLAR_CAMERA_PTZ_SPEED))
+    except (TypeError, ValueError):
+        speed = SOLAR_CAMERA_PTZ_SPEED
+    speed = max(0.05, min(1.0, speed))
+    if action in PTZ_DIRECTIONS:
+        dx, dy, dz = PTZ_DIRECTIONS[action]
+        SOLAR_PTZ.move(dx * speed, dy * speed, dz * speed)
+    elif action == "hold":
+        SOLAR_PTZ.heartbeat()
     elif action == "stop":
-        body = (
-            f"<tptz:Stop><tptz:ProfileToken>{SOLAR_CAMERA_PROFILE}</tptz:ProfileToken>"
-            "<tptz:PanTilt>true</tptz:PanTilt><tptz:Zoom>true</tptz:Zoom></tptz:Stop>"
-        )
+        SOLAR_PTZ.stop()
     elif action == "home":
-        body = f"<tptz:GotoHomePosition><tptz:ProfileToken>{SOLAR_CAMERA_PROFILE}</tptz:ProfileToken></tptz:GotoHomePosition>"
+        SOLAR_PTZ.goto_home()
     elif action == "preset":
-        token = str(payload.get("token", "")).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+        token = str(payload.get("token", "")).strip()
         if not token:
             return jsonify({"error": "Preset token is required"}), 400
-        body = (
-            f"<tptz:GotoPreset><tptz:ProfileToken>{SOLAR_CAMERA_PROFILE}</tptz:ProfileToken>"
-            f"<tptz:PresetToken>{token}</tptz:PresetToken></tptz:GotoPreset>"
-        )
+        SOLAR_PTZ.goto_preset(token)
     else:
         return jsonify({"error": "Unsupported PTZ action"}), 400
-    try:
-        onvif_ptz_request(body)
-        return jsonify({"ok": True})
-    except Exception as error:
-        return jsonify({"error": str(error)}), 502
+    return jsonify({"ok": True, "ptz": SOLAR_PTZ.health()}), 202
+
+
+@app.route("/api/camera/solar/ptz/health")
+def solar_camera_ptz_health():
+    return jsonify(SOLAR_PTZ.health())
 
 
 @app.route("/api/camera/solar/presets")

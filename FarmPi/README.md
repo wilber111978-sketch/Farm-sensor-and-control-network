@@ -55,4 +55,8 @@ sudo bash ~/farm-src/FarmPi/install-go2rtc.sh
   (substream only, low frame rate). The "Basic view" button forces it.
 - H.264 on the camera's substream gives the widest browser support and the
   lowest delay (WebRTC). With H.265, Chrome on Android plays it over MSE.
-- PTZ buttons move while held and stop on release.
+- PTZ (`ptz_controller.py`): one background worker per camera keeps a single
+  connection open, sends only the latest command, retries STOP until the camera
+  accepts it, and stops the camera if the tablet's heartbeat goes quiet for
+  1.5 s. The page has diagonals, Slow/Normal/Fast speed and a live response-time
+  indicator (`/api/camera/solar/ptz/health`).

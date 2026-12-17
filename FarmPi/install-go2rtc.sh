@@ -37,9 +37,10 @@ STAMP="$(date +%Y%m%d-%H%M%S)"
 echo "==> Merging camera update into deployed app.py (backup: app.py.backup-$STAMP)"
 cp -a "$APP_DIR/app.py" "$APP_DIR/app.py.backup-$STAMP"
 install -d -o "$SERVICE_USER" -g "$SERVICE_USER" "$APP_DIR/tools" "$APP_DIR/static/go2rtc"
-for f in make_go2rtc_config.py apply_camera_update.py camera_update_hunks.json; do
+for f in make_go2rtc_config.py apply_camera_update.py camera_update_hunks.json ptz_update_hunks.json; do
   install -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0644 "$SRC_DIR/tools/$f" "$APP_DIR/tools/"
 done
+install -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0644 "$SRC_DIR/ptz_controller.py" "$APP_DIR/ptz_controller.py"
 MERGED=1
 python3 "$APP_DIR/tools/apply_camera_update.py" "$APP_DIR/app.py" || MERGED=0
 
